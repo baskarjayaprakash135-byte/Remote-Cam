@@ -1,0 +1,90 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RemoteCam Viewer</title>
+<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;
+            font-family:-apple-system,Helvetica,Arial,sans-serif;text-align:center}
+  #remote{width:100%;height:100vh;object-fit:contain;background:#000}
+  #status{position:fixed;top:12px;left:12px;font-size:12px;color:#9aa;
+          background:rgba(0,0,0,.5);padding:5px 12px;border-radius:20px}
+  .bar{position:fixed;bottom:18px;left:0;right:0}
+  button{font-size:16px;padding:13px 22px;margin:6px;border:0;border-radius:12px;
+         background:rgba(30,30,30,.85);color:#fff;cursor:pointer}
+  button:hover{background:rgba(60,60,60,.9)}
+</style>
+</head>
+<body>
+  <div id="status">connecting…</div>
+  <video id="remote" autoplay playsinline muted></video>
+  <div class="bar">
+    <button id="unmute">🔊 Sound</button>
+    <button id="flip">Switch camera</button>
+    <button id="full">Fullscreen</button>
+  </div>
+
+<script>
+// Same fixed address as the phone — connects automatically, no code needed.
+const PEER_ID = 'baskar-remotecam-a7f3k9q2';
+const ICE = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun.relay.metered.ca:80" },
+  { urls: "turn:openrelay.metered.ca:80",  username: "openrelayproject", credential: "openrelayproject" },
+  { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" }
+];
+
+const statusEl = document.getElementById('status');
+const remote = document.getElementById('remote');
+
+let peer = null, dataConn = null, gotStream = false, retryTimer = null;
+
+function setStatus(s){ statusEl.textContent = s; }
+function retryLater(){
+  if (retryTimer) return;
+  setStatus('reconnecting…');
+  retryTimer = setTimeout(() => { retryTimer = null; connect(); }, 3000);
+}
+
+function connect(){
+  try { if (peer) peer.destroy(); } catch(e){}
+  gotStream = false;
+  setStatus('connecting…');
+  peer = new Peer({ config: { iceServers: ICE } });
+
+  peer.on('open', () => {
+    dataConn = peer.connect(PEER_ID);
+    dataConn.on('open', () => dataConn.send('ready'));
+    dataConn.on('close', () => { if (!gotStream) retryLater(); });
+  });
+
+  peer.on('call', call => {
+    call.answer();
+    call.on('stream', s => {
+      gotStream = true;
+      remote.srcObject = s;
+      setStatus('live');
+    });
+    const pc = call.peerConnection;
+    if (pc) pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (st === 'failed' || st === 'disconnected') retryLater();
+    };
+  });
+
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch(e){} });
+  peer.on('error', () => retryLater());
+
+  setTimeout(() => { if (!gotStream) retryLater(); }, 8000);
+}
+
+document.getElementById('unmute').onclick = () => { remote.muted = false; remote.play(); };
+document.getElementById('flip').onclick   = () => { if (dataConn && dataConn.open) dataConn.send('switch'); };
+document.getElementById('full').onclick   = () => { if (remote.requestFullscreen) remote.requestFullscreen(); };
+
+connect();   // auto-connect on load
+</script>
+</body>
+</html>

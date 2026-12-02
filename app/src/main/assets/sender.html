@@ -1,0 +1,136 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>RemoteCam</title>
+<script src="peerjs.min.js"></script>
+<style>
+  html,body{margin:0;height:100%;background:#0b0c10;color:#fff;
+            font-family:-apple-system,Roboto,sans-serif;
+            display:flex;align-items:center;justify-content:center;text-align:center}
+  .wrap{padding:32px}
+  .dot{display:inline-block;width:12px;height:12px;border-radius:50%;
+       background:#e11;margin-right:9px;vertical-align:middle;animation:pulse 1.4s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+  .title{font-size:30px;font-weight:700;margin-bottom:12px}
+  .msg{font-size:17px;color:#c9d2da;line-height:1.5}
+  #local{display:none}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="title"><span class="dot"></span>Live</div>
+    <div class="msg">Your camera is streaming to your Mac.</div>
+  </div>
+  <video id="local" autoplay playsinline muted></video>
+
+<script>
+// Fixed address shared with the Mac viewer — no code to read or type.
+const PEER_ID = 'baskar-remotecam-a7f3k9q2';
+const ICE = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun.relay.metered.ca:80" },
+  { urls: "turn:openrelay.metered.ca:80",  username: "openrelayproject", credential: "openrelayproject" },
+  { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" }
+];
+const MAX_BITRATE = 8_000_000;
+
+const localVideo = document.getElementById('local');
+let peer = null, dataConn = null, mediaCall = null, pendingViewerId = null;
+let stream = null, facing = 'environment', retrying = false, skipAudio = false;
+
+async function getCamera(){
+  if (stream) stream.getTracks().forEach(t => { t.onended = null; t.stop(); });
+
+  // Video first so a busy microphone can't block it.
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:30} },
+    audio: false
+  });
+  // Audio best-effort, once.
+  if (!skipAudio){
+    try {
+      const amic = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false }
+      });
+      amic.getAudioTracks().forEach(t => stream.addTrack(t));
+    } catch(e){ skipAudio = true; }
+  }
+  localVideo.srcObject = stream;
+
+  const v = stream.getVideoTracks()[0];
+  if (v){ v.contentHint = 'motion'; v.onended = () => scheduleRetry(); }
+
+  if (mediaCall && mediaCall.peerConnection){
+    const pc = mediaCall.peerConnection;
+    const vt = stream.getVideoTracks()[0];
+    const vs = pc.getSenders().find(x => x.track && x.track.kind === 'video');
+    if (vs && vt) await vs.replaceTrack(vt);
+    const at = stream.getAudioTracks()[0];
+    const as = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
+    if (as && at) await as.replaceTrack(at);
+    tuneBitrate(pc);
+  }
+
+  if (pendingViewerId && !mediaCall){ const id = pendingViewerId; pendingViewerId = null; callViewer(id); }
+}
+
+async function tuneBitrate(pc){
+  const vs = pc.getSenders().find(x => x.track && x.track.kind === 'video');
+  if (!vs) return;
+  const p = vs.getParameters();
+  if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+  p.encodings[0].maxBitrate = MAX_BITRATE;
+  p.encodings[0].maxFramerate = 30;
+  p.degradationPreference = 'maintain-framerate';
+  try { await vs.setParameters(p); } catch(e){}
+}
+
+function scheduleRetry(){
+  if (retrying) return;
+  retrying = true;
+  const tryAgain = async () => {
+    try { await getCamera(); retrying = false; }
+    catch(e){ setTimeout(tryAgain, 3000); }
+  };
+  setTimeout(tryAgain, 2000);
+}
+
+async function flip(){
+  facing = (facing === 'environment') ? 'user' : 'environment';
+  try { await getCamera(); } catch(e){}
+}
+
+function callViewer(viewerId){
+  if (!stream){ pendingViewerId = viewerId; return; }
+  if (mediaCall){ try { mediaCall.close(); } catch(e){} }
+  mediaCall = peer.call(viewerId, stream);
+  if (mediaCall && mediaCall.peerConnection){
+    setTimeout(() => tuneBitrate(mediaCall.peerConnection), 1000);
+  }
+}
+
+function startPeer(){
+  peer = new Peer(PEER_ID, { config: { iceServers: ICE } });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch(e){} });
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id'){ try{ peer.destroy(); }catch(_){} setTimeout(startPeer, 4000); }
+    else if (e.type === 'network'){ setTimeout(() => { try { peer.reconnect(); } catch(_){} }, 2000); }
+  });
+  peer.on('connection', conn => {
+    dataConn = conn;
+    conn.on('data', msg => {
+      if (msg === 'ready')  callViewer(conn.peer);
+      if (msg === 'switch') flip();
+    });
+  });
+}
+
+(async () => {
+  startPeer();
+  try { await getCamera(); } catch(e){ scheduleRetry(); }
+})();
+</script>
+</body>
+</html>
